@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Usage Dashboard API - Kiro + Quick (Lambda + API Gateway + Cognito)
+Description: Kiro Usage Dashboard API - Lambda + API Gateway + Cognito Auth
 
 Parameters:
   S3Location:
@@ -7,36 +7,13 @@ Parameters:
     Description: "S3 location from Q Developer console. Example: s3://your-bucket-name/your-prefix/ (DO NOT use the default value - replace with your own S3 location)"
     Default: "s3://REPLACE-YOUR-BUCKET/REPLACE-YOUR-PREFIX/"
 
-  ChatLogGroup:
-    Type: String
-    Default: "/aws/quicksight/chat-logs"
-    Description: CloudWatch Log Group for Quick chat logs
-
-  FeedbackLogGroup:
-    Type: String
-    Default: "/aws/quicksight/feedback-logs"
-    Description: CloudWatch Log Group for Quick feedback logs
-
-  AgentHoursLogGroup:
-    Type: String
-    Default: "/aws/quicksight/agent-hours-logs"
-    Description: CloudWatch Log Group for Quick agent hours logs
-
-  IndexUsageLogGroup:
-    Type: String
-    Default: "/aws/quicksight/index-usage-logs"
-    Description: CloudWatch Log Group for Quick index usage logs
-
 Resources:
 
-  # ═══════════════════════════════════════════════════════════════════════════════
-  # COGNITO (shared)
-  # ═══════════════════════════════════════════════════════════════════════════════
-
-  UserPool:
+  # ─── Cognito User Pool ────────────────────────────────────────────────────────
+  KiroDashboardUserPool:
     Type: AWS::Cognito::UserPool
     Properties:
-      UserPoolName: usage-dashboard-users
+      UserPoolName: kiro-dashboard-users
       AutoVerifiedAttributes:
         - email
       UsernameAttributes:
@@ -53,12 +30,17 @@ Resources:
           AttributeDataType: String
           Required: true
           Mutable: true
+        - Name: name
+          AttributeDataType: String
+          Required: false
+          Mutable: true
 
-  UserPoolClient:
+  # Cognito App Client (for frontend)
+  KiroDashboardUserPoolClient:
     Type: AWS::Cognito::UserPoolClient
     Properties:
-      ClientName: usage-dashboard-web
-      UserPoolId: !Ref UserPool
+      ClientName: kiro-dashboard-web
+      UserPoolId: !Ref KiroDashboardUserPool
       GenerateSecret: false
       ExplicitAuthFlows:
         - ALLOW_USER_PASSWORD_AUTH
@@ -80,17 +62,15 @@ Resources:
         - http://localhost:3000
         - http://localhost:5173
 
-  UserPoolDomain:
+  # Cognito Domain (for hosted UI login)
+  KiroDashboardUserPoolDomain:
     Type: AWS::Cognito::UserPoolDomain
     Properties:
-      Domain: usage-dashboard-auth
-      UserPoolId: !Ref UserPool
+      Domain: kiro-dashboard-auth
+      UserPoolId: !Ref KiroDashboardUserPool
 
-  # ═══════════════════════════════════════════════════════════════════════════════
-  # IAM ROLES
-  # ═══════════════════════════════════════════════════════════════════════════════
-
-  KiroLambdaRole:
+  # ─── IAM Role for Lambda ──────────────────────────────────────────────────────
+  LambdaExecutionRole:
     Type: AWS::IAM::Role
     Properties:
       RoleName: kiro-dashboard-lambda-role
@@ -104,7 +84,7 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
       Policies:
-        - PolicyName: S3AndSTS
+        - PolicyName: S3ReadAccess
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
@@ -120,38 +100,8 @@ Resources:
                   - sts:GetCallerIdentity
                 Resource: "*"
 
-  QuickLambdaRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: quick-dashboard-lambda-role
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: lambda.amazonaws.com
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
-      Policies:
-        - PolicyName: CloudWatchLogsRead
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - logs:StartQuery
-                  - logs:GetQueryResults
-                  - logs:DescribeLogGroups
-                  - logs:DescribeLogStreams
-                  - logs:GetLogEvents
-                Resource: "*"
-
-  # ═══════════════════════════════════════════════════════════════════════════════
-  # LAMBDA FUNCTIONS
-  # ═══════════════════════════════════════════════════════════════════════════════
-
-  KiroFunction:
+  # ─── Lambda Function ──────────────────────────────────────────────────────────
+  KiroDashboardFunction:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: kiro-dashboard-api
@@ -159,94 +109,66 @@ Resources:
       Handler: lambda_function.lambda_handler
       Code:
         ZipFile: |
+          # Placeholder - will be updated by deploy script
           def lambda_handler(event, context):
               return {"statusCode": 200, "body": "Deploying..."}
-      Role: !GetAtt KiroLambdaRole.Arn
+      Role: !GetAtt LambdaExecutionRole.Arn
       Timeout: 30
       MemorySize: 256
       Environment:
         Variables:
           S3_LOCATION: !Ref S3Location
+          AWS_REGION_NAME: !Ref "AWS::Region"
 
-  QuickFunction:
-    Type: AWS::Lambda::Function
-    Properties:
-      FunctionName: quick-dashboard-api
-      Runtime: python3.12
-      Handler: quick_lambda.lambda_handler
-      Code:
-        ZipFile: |
-          def lambda_handler(event, context):
-              return {"statusCode": 200, "body": "Deploying..."}
-      Role: !GetAtt QuickLambdaRole.Arn
-      Timeout: 60
-      MemorySize: 256
-      Environment:
-        Variables:
-          CHAT_LOG_GROUP: !Ref ChatLogGroup
-          FEEDBACK_LOG_GROUP: !Ref FeedbackLogGroup
-          AGENT_HOURS_LOG_GROUP: !Ref AgentHoursLogGroup
-          INDEX_USAGE_LOG_GROUP: !Ref IndexUsageLogGroup
-
-  # ═══════════════════════════════════════════════════════════════════════════════
-  # API GATEWAY (single API with shared Cognito auth)
-  # ═══════════════════════════════════════════════════════════════════════════════
-
-  DashboardApi:
+  # ─── API Gateway REST API ─────────────────────────────────────────────────────
+  KiroDashboardApi:
     Type: AWS::ApiGateway::RestApi
     Properties:
-      Name: usage-dashboard-api
-      Description: Kiro + Quick Usage Dashboard API
+      Name: kiro-dashboard-api
+      Description: Kiro Usage Dashboard API with Cognito Auth
       EndpointConfiguration:
         Types:
           - REGIONAL
 
+  # Cognito Authorizer
   CognitoAuthorizer:
     Type: AWS::ApiGateway::Authorizer
     Properties:
       Name: CognitoAuth
       Type: COGNITO_USER_POOLS
-      RestApiId: !Ref DashboardApi
+      RestApiId: !Ref KiroDashboardApi
       IdentitySource: method.request.header.Authorization
       ProviderARNs:
-        - !GetAtt UserPool.Arn
+        - !GetAtt KiroDashboardUserPool.Arn
 
-  # --- /kiro resource ---
-  KiroResource:
+  # Proxy Resource: /{proxy+}
+  ProxyResource:
     Type: AWS::ApiGateway::Resource
     Properties:
-      RestApiId: !Ref DashboardApi
-      ParentId: !GetAtt DashboardApi.RootResourceId
-      PathPart: kiro
-
-  # --- /kiro/{proxy+} ---
-  KiroProxyResource:
-    Type: AWS::ApiGateway::Resource
-    Properties:
-      RestApiId: !Ref DashboardApi
-      ParentId: !Ref KiroResource
+      RestApiId: !Ref KiroDashboardApi
+      ParentId: !GetAtt KiroDashboardApi.RootResourceId
       PathPart: "{proxy+}"
 
-  KiroProxyMethod:
+  # ANY method on /{proxy+} - protected by Cognito
+  ProxyMethod:
     Type: AWS::ApiGateway::Method
     Properties:
-      RestApiId: !Ref DashboardApi
-      ResourceId: !Ref KiroProxyResource
+      RestApiId: !Ref KiroDashboardApi
+      ResourceId: !Ref ProxyResource
       HttpMethod: ANY
       AuthorizationType: COGNITO_USER_POOLS
       AuthorizerId: !Ref CognitoAuthorizer
-      RequestParameters:
-        method.request.path.proxy: true
       Integration:
         Type: AWS_PROXY
         IntegrationHttpMethod: POST
-        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${KiroFunction.Arn}/invocations"
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${KiroDashboardFunction.Arn}/invocations"
 
-  KiroProxyOptions:
+  # OPTIONS method for CORS on /{proxy+} - no auth (preflight)
+  ProxyOptionsMethod:
     Type: AWS::ApiGateway::Method
     Properties:
-      RestApiId: !Ref DashboardApi
-      ResourceId: !Ref KiroProxyResource
+      RestApiId: !Ref KiroDashboardApi
+      ResourceId: !Ref ProxyResource
       HttpMethod: OPTIONS
       AuthorizationType: NONE
       Integration:
@@ -256,7 +178,7 @@ Resources:
         IntegrationResponses:
           - StatusCode: 200
             ResponseParameters:
-              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key'"
               method.response.header.Access-Control-Allow-Methods: "'GET,OPTIONS'"
               method.response.header.Access-Control-Allow-Origin: "'*'"
             ResponseTemplates:
@@ -268,111 +190,49 @@ Resources:
             method.response.header.Access-Control-Allow-Methods: true
             method.response.header.Access-Control-Allow-Origin: true
 
-  # --- /quick resource ---
-  QuickResource:
-    Type: AWS::ApiGateway::Resource
-    Properties:
-      RestApiId: !Ref DashboardApi
-      ParentId: !GetAtt DashboardApi.RootResourceId
-      PathPart: quick
-
-  # --- /quick/{proxy+} for Quick ---
-  QuickProxyResource:
-    Type: AWS::ApiGateway::Resource
-    Properties:
-      RestApiId: !Ref DashboardApi
-      ParentId: !Ref QuickResource
-      PathPart: "{proxy+}"
-
-  QuickProxyMethod:
-    Type: AWS::ApiGateway::Method
-    Properties:
-      RestApiId: !Ref DashboardApi
-      ResourceId: !Ref QuickProxyResource
-      HttpMethod: ANY
-      AuthorizationType: COGNITO_USER_POOLS
-      AuthorizerId: !Ref CognitoAuthorizer
-      RequestParameters:
-        method.request.path.proxy: true
-      Integration:
-        Type: AWS_PROXY
-        IntegrationHttpMethod: POST
-        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${QuickFunction.Arn}/invocations"
-
-  QuickProxyOptions:
-    Type: AWS::ApiGateway::Method
-    Properties:
-      RestApiId: !Ref DashboardApi
-      ResourceId: !Ref QuickProxyResource
-      HttpMethod: OPTIONS
-      AuthorizationType: NONE
-      Integration:
-        Type: MOCK
-        RequestTemplates:
-          application/json: '{"statusCode": 200}'
-        IntegrationResponses:
-          - StatusCode: 200
-            ResponseParameters:
-              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
-              method.response.header.Access-Control-Allow-Methods: "'GET,OPTIONS'"
-              method.response.header.Access-Control-Allow-Origin: "'*'"
-            ResponseTemplates:
-              application/json: ''
-      MethodResponses:
-        - StatusCode: 200
-          ResponseParameters:
-            method.response.header.Access-Control-Allow-Headers: true
-            method.response.header.Access-Control-Allow-Methods: true
-            method.response.header.Access-Control-Allow-Origin: true
-
-  # --- Deploy ---
+  # Deploy API
   ApiDeployment:
     Type: AWS::ApiGateway::Deployment
     DependsOn:
-      - KiroProxyMethod
-      - KiroProxyOptions
-      - QuickProxyMethod
-      - QuickProxyOptions
+      - ProxyMethod
+      - ProxyOptionsMethod
     Properties:
-      RestApiId: !Ref DashboardApi
+      RestApiId: !Ref KiroDashboardApi
 
+  # Stage
   ApiStage:
     Type: AWS::ApiGateway::Stage
     Properties:
-      RestApiId: !Ref DashboardApi
+      RestApiId: !Ref KiroDashboardApi
       DeploymentId: !Ref ApiDeployment
       StageName: prod
 
-  # --- Lambda Permissions ---
-  KiroLambdaPermission:
+  # Lambda permission for API Gateway
+  LambdaApiPermission:
     Type: AWS::Lambda::Permission
     Properties:
-      FunctionName: !Ref KiroFunction
+      FunctionName: !Ref KiroDashboardFunction
       Action: lambda:InvokeFunction
       Principal: apigateway.amazonaws.com
-      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DashboardApi}/*"
-
-  QuickLambdaPermission:
-    Type: AWS::Lambda::Permission
-    Properties:
-      FunctionName: !Ref QuickFunction
-      Action: lambda:InvokeFunction
-      Principal: apigateway.amazonaws.com
-      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DashboardApi}/*"
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${KiroDashboardApi}/*"
 
 Outputs:
   ApiUrl:
-    Description: API Base URL
-    Value: !Sub "https://${DashboardApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+    Description: API URL
+    Value: !Sub "https://${KiroDashboardApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
 
   UserPoolId:
     Description: Cognito User Pool ID
-    Value: !Ref UserPool
+    Value: !Ref KiroDashboardUserPool
 
   UserPoolClientId:
-    Description: Cognito App Client ID
-    Value: !Ref UserPoolClient
+    Description: Cognito App Client ID (for frontend)
+    Value: !Ref KiroDashboardUserPoolClient
 
   CognitoLoginUrl:
     Description: Cognito Hosted UI Login URL
-    Value: !Sub "https://usage-dashboard-auth.auth.${AWS::Region}.amazoncognito.com/login?client_id=${UserPoolClient}&response_type=token&scope=openid+email+profile&redirect_uri=http://localhost:3000"
+    Value: !Sub "https://kiro-dashboard-auth.auth.${AWS::Region}.amazoncognito.com/login?client_id=${KiroDashboardUserPoolClient}&response_type=token&scope=openid+email+profile&redirect_uri=http://localhost:3000"
+
+  LambdaFunctionName:
+    Description: Lambda function name
+    Value: !Ref KiroDashboardFunction
